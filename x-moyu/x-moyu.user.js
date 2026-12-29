@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X.com 摸鱼阅读模式（去社交化）
 // @namespace    local.x-moyu
-// @version      1.2.0
-// @description  把 x.com / twitter.com 压成纯内容阅读器：隐藏左右两栏与各种浮层、推广、升级引导、发帖框、认证徽章与关注按钮，信息流居中加宽、图片缩放，互动栏只留喜欢与书签；带一键还原开关。
+// @version      1.3.0
+// @description  把 x.com / twitter.com 压成纯内容阅读器：隐藏左右两栏与各种浮层、推广、升级引导、发帖框、认证徽章与关注按钮，信息流居中加宽、图片缩放；阅读／互动／原站三档循环切换，互动档可以正常发评论。
 // @author       whengu
 // @homepageURL  https://github.com/whengu/userscripts/tree/main/x-moyu
 // @supportURL   https://github.com/whengu/userscripts/issues
@@ -18,11 +18,16 @@
 /*
  * 设计要点（改之前先读）
  * 1. X 是虚拟列表 + React 复用节点：所有能声明式的规则一律走 CSS，JS 只做
- *    「文本判定 + 点击 + 标题伪装 + 开关」，并且每次扫描都重新求值，不给节点打永久标记，
+ *    「文本判定 + 定位容器 + 模式切换 + 隐身」，并且每次扫描都重新求值，不给节点打永久标记，
  *    否则节点被复用后会出现「普通推文被永久隐藏」的误杀。
  * 2. data-testid 是 X 的内部实现，随时可能改名。所有选择器失配都只会让某一条规则不生效，
  *    不会白屏。重取选择器的方法见同目录 DESIGN.md 的「取证方式」一节。
  * 3. aria-label 随界面语言变化，不作为默认依据（Grok 例外：品牌名在各语言里都出现）。
+ * 4. 作用域铁律：凡是「信息流内部」的规则，一律用 inFeed() 加 primaryColumn 前缀。
+ *    发帖与评论弹窗挂在 #layers 下，输入框、图片/GIF/投票/定位按钮的 testid 跟首页发帖框
+ *    **同名**（只有发送按钮不同：首页是 tweetButtonInline，弹窗是 tweetButton）。
+ *    不限定作用域就会把评论弹窗掏成一个打不了字的空框——这个坑踩过，别再踩。
+ * 5. 模式（档位）是配置块之间的差异，不是散开关：只读 CONFIG.modes 的键决定循环顺序。
  */
 
 (function () {
@@ -30,9 +35,25 @@
 
   // ======================= 配置：只改这里 =======================
   const CONFIG = {
+    // ---- 模式 ----
+    // 'read' 纯净阅读 / 'interact' 能评论 / 'off' 完全不注入（等于原站）。
+    // 右下角按钮和快捷键都按 modes 的书写顺序循环；刷新页面回到这里写的默认值（不记忆）。
+    mode: 'read',
+
+    // 每个模式只写与下面默认值的差异，没写的项所有模式共用。想加一档就再加一个块，
+    // 它自动进循环，顺序就是这里的书写顺序。
+    modes: {
+      read: { label: '阅读' },
+      interact: {
+        label: '互动',
+        // 放开「回复」按钮：点它弹出评论窗口，弹窗在 #layers 下，不受本页任何规则影响
+        keepActions: ['reply', 'like', 'bookmark'],
+      },
+    },
+
     // ---- 布局 ----
     hideLeftNav: true,        // 左栏：主页/探索/通知/私信/发帖/头像菜单
-    hideRightPanel: true,     // 右栏：搜索框、趋势、推荐关注、相关用户（关掉后想搜索按 Alt+X 临时还原）
+    hideRightPanel: true,     // 右栏：搜索框、趋势、推荐关注、相关用户（想搜索切到 off 档）
     hideBottomBar: true,      // 窄屏底部导航
     hideDrawers: true,        // 右下角 Grok 抽屉、私信抽屉
     hidePaywallScrim: true,   // Premium 全屏遮罩（付费墙拦截层）
@@ -43,11 +64,11 @@
     // ---- 去社交化 ----
     hideAds: true,            // 推广卡片（依据 placementTracking 容器 + 「广告/推广/Promoted」标签文本）
     hideUpsell: true,         // 开启推送通知、Premium 升级等引导卡片
-    hideComposer: true,       // 顶部发帖框（含自己的头像与发帖按钮）；要发帖按 Alt+X 临时还原
-    hideActionRow: true,      // 互动栏：默认整条收掉，只留 keepActions 里列出的动作
-    keepActions: ['like', 'bookmark'], // 互动栏里保留哪些动作：reply 回复 / retweet 转帖 / like 喜欢 / views 浏览量 / bookmark 书签 / share 分享；[] = 整条隐藏
+    hideComposer: true,       // 信息流顶部的发帖框（评论不受影响：弹窗是 #layers 下的另一套节点）
+    hideActionRow: true,      // 互动栏：整条按 keepActions 过滤，列表为空就整条收掉
+    keepActions: ['like', 'bookmark'], // 保留哪些动作：reply 回复 / retweet 转帖 / like 喜欢 / views 浏览量 / bookmark 书签 / share 分享
     hideGrok: true,           // 每张推文上的 Grok 悬浮按钮
-    hideAvatars: true,        // 头像（连同 40px 头像槽一起收，避免留缩进）
+    hideAvatars: true,        // 头像（连同头像槽一起收，避免留缩进）
     hideVerifiedBadges: true, // 认证小蓝标
     hideFollowButtons: true,  // 关注 / 取关 / 私信按钮、主页「更多」菜单
     hideProfileStats: false,  // 个人主页的「正在关注 / 关注者」数字
@@ -63,9 +84,9 @@
     stealthFavicon: false,    // true = 换成中性灰文档图标
     grayscale: false,         // true = 整站灰度，远看不像社交软件
 
-    // ---- 开关 ----
-    toggleButton: true,       // 右下角小按钮，点一下整体还原 / 恢复
-    toggleHotkey: 'alt+x',    // 同上，组合键。X 自带快捷键是裸键，带修饰键不冲突
+    // ---- 切换入口 ----
+    toggleButton: true,       // 右下角小按钮，点一下切到下一档
+    toggleHotkey: 'alt+x',    // 同上。X 自带快捷键是裸键，带修饰键不冲突
     debug: false,
   };
   // =============================================================
@@ -96,6 +117,9 @@
     photo: '[data-testid="tweetPhoto"]',
   };
 
+  // 见设计要点 4：信息流内部的规则一律带这个前缀，弹窗（#layers）不受影响
+  const inFeed = (s) => `${SEL.primary} ${s}`;
+
   // 互动栏里各个动作的定位方式（实测 reply/retweet/like/bookmark 有稳定 testid，
   // 浏览量是一个指向 /analytics 的链接，分享按钮只有本地化 aria-label）
   const ACTION_SELECTOR = {
@@ -109,6 +133,23 @@
 
   const log = (...a) => { if (CONFIG.debug) console.log('[x-moyu]', ...a); };
 
+  // ---------- 模式 ----------
+  const MODES = (CONFIG.modes && typeof CONFIG.modes === 'object') ? CONFIG.modes : {};
+  const MODE_ORDER = Object.keys(MODES).concat('off');
+
+  function resolve(m) {
+    if (m === 'off') return null; // off：不产出任何规则，页面完全交给 X
+    return Object.assign({}, CONFIG, MODES[m] || {});
+  }
+
+  let mode = MODE_ORDER.includes(CONFIG.mode) ? CONFIG.mode : MODE_ORDER[0];
+  let ACTIVE = resolve(mode); // 当前生效配置；off 档为 null
+
+  function modeLabel(m) {
+    if (m === 'off') return '已关闭';
+    return (MODES[m] && MODES[m].label) || m;
+  }
+
   // ---------- CSS ----------
   function normalizeWidth(v) {
     if (typeof v === 'number') return v + 'px';
@@ -120,7 +161,7 @@
     const out = [];
     const hide = (...sels) => { if (sels.length) out.push(sels.join(',\n') + '{display:none!important}'); };
 
-    // 浮层与两栏
+    // 浮层与两栏（这些在信息流之外，本来就该全局生效）
     if (c.hideLeftNav) hide(SEL.leftNav);
     if (c.hideRightPanel) hide(SEL.rightCol);
     if (c.hideBottomBar) hide(SEL.bottomBar);
@@ -129,7 +170,7 @@
 
     // 信息流宽度：main → 三层固定宽度 wrapper → primaryColumn → 内部时间线流
     // 说明：只放开前三层的话，primaryColumn 变宽了但里面的时间线流仍被它自己的
-    // max-width:600px 钉住（实测 article 还是 600 宽），所以要连内部这层一起放开。
+    // max-width 钉住（实测 article 还是 600 宽），所以要连内部这层一起放开。
     if (c.widenFeed) {
       out.push(`${SEL.main}{width:100%!important;max-width:none!important;margin:0!important}`);
       out.push([
@@ -144,50 +185,64 @@
       out.push(`${SEL.primary} > div > div{width:100%!important;max-width:none!important}`);
     }
 
-    // 卡片级清理（:has 需 Chrome/Edge 105+、Firefox 121+、Safari 15.4+）
-    if (c.hideUpsell) hide(`${SEL.cell}:has(${SEL.inlinePrompt})`, SEL.inlinePrompt, '[data-testid="premium-signup-tab"]');
-    if (c.hideAds) hide(`${SEL.cell}:has(${SEL.placement})`);
-    // 发帖框：CSS 先把里面可见的零件拆掉（兜底：万一 JS 判定失败也不至于留一整个框），
-    // 整块的塌陷交给 scanComposer()（实测只拆零件会留下 67px 空带）。
-    if (c.hideComposer) hide('[data-testid^="tweetTextarea_"]', '[data-testid="tweetButtonInline"]', '[data-testid="fileInput"]', '[data-testid="geoButton"]', '[data-testid="gifSearchButton"]', '[data-testid="createPollButton"]', '[data-testid="emojiButton"]');
+    // 以下全部限定在信息流列内（inFeed），弹窗里同名的输入框、工具栏、头像不受牵连
 
-    // 推文内部
+    // 卡片级清理（:has 需 Chrome/Edge 105+、Firefox 121+、Safari 15.4+）
+    if (c.hideUpsell) hide(`${inFeed(SEL.cell)}:has(${SEL.inlinePrompt})`, inFeed(SEL.inlinePrompt), '[data-testid="premium-signup-tab"]');
+    if (c.hideAds) hide(`${inFeed(SEL.cell)}:has(${SEL.placement})`);
+
+    // 发帖框：CSS 先把里面可见的零件拆掉（兜底：万一 JS 判定失败也不至于留一整个框），
+    // 整块的塌陷交给 scanComposer()（实测只拆零件会留下一条空带）。
+    if (c.hideComposer) {
+      hide(
+        inFeed('[data-testid^="tweetTextarea_"]'),
+        inFeed('[data-testid="tweetButtonInline"]'),
+        inFeed('[data-testid="fileInput"]'),
+        inFeed('[data-testid="geoButton"]'),
+        inFeed('[data-testid="gifSearchButton"]'),
+        inFeed('[data-testid="createPollButton"]'),
+        inFeed('[data-testid="emojiButton"]')
+      );
+    }
+
+    // 互动栏
+    const row = inFeed(SEL.actionRow);
     if (c.hideActionRow) {
       const keep = (Array.isArray(c.keepActions) ? c.keepActions : [])
         .map((k) => String(k).trim().toLowerCase())
         .filter((k) => ACTION_SELECTOR[k]);
       if (keep.length) {
         // 实测：互动栏是 flex + space-between，只留两三个动作会被拉到两端，所以改成左对齐
-        out.push(`${SEL.actionRow}{justify-content:flex-start!important}`);
-        hide(`${SEL.actionRow} > div`);
+        out.push(`${row}{justify-content:flex-start!important}`);
+        hide(`${row} > div`);
         keep.forEach((k) => out.push(
-          `${SEL.actionRow} > div:has(${ACTION_SELECTOR[k]}){display:flex!important;margin-right:14px!important}`
+          `${row} > div:has(${ACTION_SELECTOR[k]}){display:flex!important;margin-right:14px!important}`
         ));
       } else {
-        hide(SEL.actionRow);
+        hide(row);
       }
     }
-    if (c.hideGrok) hide('button[aria-label*="Grok"]');
-    if (c.hideAvatars) hide(SEL.avatar, `div:has(> ${SEL.avatar})`);
-    if (c.hideVerifiedBadges) hide(SEL.verified);
-    if (c.hideFollowButtons) hide('[data-testid$="-follow"]', '[data-testid="userActions"]', '[data-testid="sendDMFromProfile"]');
-    if (c.hideTranslateButtons) hide('button[aria-label*="原文"]', 'button[aria-label*="翻译"]');
-    if (c.hideProfileStats) hide(`${SEL.primary} a[href$="/following"]`, `${SEL.primary} a[href$="/followers"]`);
+
+    if (c.hideGrok) hide(inFeed('button[aria-label*="Grok"]'));
+    if (c.hideAvatars) hide(inFeed(SEL.avatar), inFeed(`div:has(> ${SEL.avatar})`));
+    if (c.hideVerifiedBadges) hide(inFeed(SEL.verified));
+    if (c.hideFollowButtons) hide(inFeed('[data-testid$="-follow"]'), inFeed('[data-testid="userActions"]'), inFeed('[data-testid="sendDMFromProfile"]'));
+    if (c.hideTranslateButtons) hide(inFeed('button[aria-label*="原文"]'), inFeed('button[aria-label*="翻译"]'));
+    if (c.hideProfileStats) hide(inFeed('a[href$="/following"]'), inFeed('a[href$="/followers"]'));
 
     // 媒体缩放：不要对图片或 tweetPhoto 本身下手——实测它们是「撑满可用宽度 + 内联
     // padding-bottom:X% 撑比例」的结构，给它们加 zoom / max-width 会出现「宽度缩了、
     // 高度不变」的压扁（实测 zoom 还被百分比解析抵消，等于没生效）。
     // 正确做法：JS 给「只包含媒体的最外层容器」打 class，这里给它限宽；
     // 因为高度是 padding-bottom 百分比撑出来的，限宽后整块按比例一起缩，不留空白。
-    // 实测单图 727x425 → 436x255（比例不变），多图条 727x498 → 436x298（比例不变）。
     const scale = Number(c.mediaScale);
     if (scale > 0 && scale < 1) {
       out.push(`${SEL.primary} .${MEDIA_CLS}{max-width:calc(100% * ${scale})!important}`);
     }
 
     // 阅读体验
-    if (c.tweetFontSizePx > 0) out.push(`${SEL.tweetText}{font-size:${c.tweetFontSizePx}px!important}`);
-    if (c.tweetLineHeight > 0) out.push(`${SEL.tweetText}{line-height:${c.tweetLineHeight}!important}`);
+    if (c.tweetFontSizePx > 0) out.push(`${inFeed(SEL.tweetText)}{font-size:${c.tweetFontSizePx}px!important}`);
+    if (c.tweetLineHeight > 0) out.push(`${inFeed(SEL.tweetText)}{line-height:${c.tweetLineHeight}!important}`);
     if (c.grayscale) out.push('html{filter:grayscale(1)!important}');
 
     out.push(`.${HIDDEN_CLS}{display:none!important}`);
@@ -201,7 +256,7 @@
     if (existing) { styleEl = existing; return; }
     const el = document.createElement('style');
     el.id = STYLE_ID;
-    el.textContent = buildCss(CONFIG);
+    el.textContent = ACTIVE ? buildCss(ACTIVE) : '';
     (document.head || document.documentElement).appendChild(el);
     styleEl = el;
     log('style injected,', el.textContent.split('\n').length, 'lines');
@@ -209,7 +264,7 @@
 
   // ---------- 推广卡片文本判定（CSS 表达不了的部分）----------
   // 规则：卡片里存在「文本恰好是广告标签」的叶子节点，且它不在正文 / 用户名 / 链接 / 卡片内。
-  // 用精确匹配而不是包含匹配，避免误杀正文里恰好提到「广告」的普通推文。
+  // 用精确匹配而不是包含匹配，避免误伤正文里恰好提到「广告」的普通推文。
   const AD_LABEL = /^(广告|推广|促销|Promoted|Ad|Advertisement)$/i;
 
   function findAdLabel(cell) {
@@ -231,13 +286,13 @@
   }
 
   function scanCells(root) {
-    if (!styleEl || styleEl.disabled) return;
+    const on = !!(ACTIVE && ACTIVE.hideAds);
     const scope = root && root.querySelectorAll ? root : document;
     const cells = scope.querySelectorAll(SEL.cell);
     if (!cells.length) return;
     let changed = 0;
     for (const cell of cells) {
-      const isAd = !!findAdLabel(cell);
+      const isAd = on && !!findAdLabel(cell);
       if (isAd && !cell.classList.contains(HIDDEN_CLS)) { cell.classList.add(HIDDEN_CLS); changed++; }
       else if (!isAd && cell.classList.contains(HIDDEN_CLS)) { cell.classList.remove(HIDDEN_CLS); changed++; } // 节点被复用：必须撤销
     }
@@ -248,6 +303,7 @@
   // 发帖框的容器没有任何稳定标识（实测连上 9 层都是无名 div），但「输入框」和「发帖按钮」
   // 有稳定 testid，取二者最近公共祖先即为发帖框；并用两道保险防止误伤信息流：
   // 容器高度超限或容器里含推文，就不动手。
+  // 查询必须限定在信息流列内：评论弹窗里的输入框同名，误抓会把弹窗判定成发帖框。
   const composerMarks = new Set();
 
   function commonAncestor(a, b) {
@@ -258,13 +314,13 @@
   }
 
   function scanComposer() {
-    const on = CONFIG.hideComposer && styleEl && !styleEl.disabled;
+    const on = !!(ACTIVE && ACTIVE.hideComposer);
     for (const el of [...composerMarks]) {
       if (!on || !el.isConnected) { el.classList.remove(HIDDEN_CLS); composerMarks.delete(el); }
     }
     if (!on) return;
-    const field = document.querySelector('[data-testid^="tweetTextarea_"]');
-    const btn = document.querySelector('[data-testid="tweetButtonInline"]');
+    const field = document.querySelector(inFeed('[data-testid^="tweetTextarea_"]'));
+    const btn = document.querySelector(inFeed('[data-testid="tweetButtonInline"]'));
     if (!field || !btn) return;
     const box = commonAncestor(field, btn);
     if (!box || composerMarks.has(box)) return;
@@ -295,8 +351,8 @@
   }
 
   function scanMedia() {
-    const scale = Number(CONFIG.mediaScale);
-    const on = scale > 0 && scale < 1 && styleEl && !styleEl.disabled;
+    const scale = ACTIVE ? Number(ACTIVE.mediaScale) : 0;
+    const on = scale > 0 && scale < 1;
     const marked = document.querySelectorAll('.' + MEDIA_CLS);
     if (!on) { marked.forEach((el) => el.classList.remove(MEDIA_CLS)); return; }
     const next = new Set();
@@ -312,7 +368,7 @@
   // ---------- 隐身：标题 / favicon ----------
   let keepTitle = false;
   function enforceTitle() {
-    if (!keepTitle) return;
+    if (!keepTitle || !ACTIVE) return;
     if (document.title !== CONFIG.stealthTitle) document.title = CONFIG.stealthTitle;
   }
 
@@ -327,7 +383,7 @@
     );
 
   function enforceFavicon() {
-    if (!CONFIG.stealthFavicon) return;
+    if (!CONFIG.stealthFavicon || !ACTIVE) return;
     const links = [...document.querySelectorAll('link[rel~="icon"]')];
     // 只有当前已经不是我们的图标时才动手：head 变化的观察会由这次替换自身触发，
     // 不加这个闸门就是无限循环替换。
@@ -341,37 +397,57 @@
     log('favicon replaced');
   }
 
-  // ---------- 开关 ----------
-  let enabled = true;
-  function setEnabled(on) {
-    enabled = on;
-    if (styleEl) styleEl.disabled = !on;
-    if (!on) {
-      document.querySelectorAll('.' + HIDDEN_CLS).forEach((el) => el.classList.remove(HIDDEN_CLS));
-      composerMarks.clear(); // 记账必须一起清，否则再开启时 scanComposer 会以为已经处理过而不再打标记
-    } else { scheduleScan(0); }
-    if (toggleEl) toggleEl.textContent = on ? '🐟 阅读模式' : '🐟 已关闭';
-    log('enabled =', on);
+  // ---------- 模式切换 ----------
+  let toggleEl = null;
+
+  function clearMarks() {
+    document.querySelectorAll('.' + HIDDEN_CLS).forEach((el) => el.classList.remove(HIDDEN_CLS));
+    document.querySelectorAll('.' + MEDIA_CLS).forEach((el) => el.classList.remove(MEDIA_CLS));
+    composerMarks.clear(); // 记账必须一起清，否则再开启时 scanComposer 以为已经处理过而不再打标记
   }
 
-  let toggleEl = null;
+  function syncToggle() {
+    if (!toggleEl) return;
+    toggleEl.textContent = '🐟 ' + modeLabel(mode);
+    toggleEl.title = `X 阅读模式 v${VERSION}｜当前：${modeLabel(mode)}｜点击或 ${CONFIG.toggleHotkey || '快捷键'} 切下一档`;
+    toggleEl.style.opacity = ACTIVE ? '.4' : '.75';
+  }
+
+  function applyMode(next) {
+    if (!MODE_ORDER.includes(next)) return;
+    mode = next;
+    ACTIVE = resolve(mode);
+    ensureStyle();
+    if (styleEl) {
+      if (ACTIVE) { styleEl.textContent = buildCss(ACTIVE); styleEl.disabled = false; }
+      else { clearMarks(); styleEl.textContent = ''; styleEl.disabled = true; }
+    }
+    if (ACTIVE) scheduleScan(0);
+    syncToggle();
+    log('mode =', mode);
+  }
+
+  function cycleMode() {
+    const i = Math.max(0, MODE_ORDER.indexOf(mode));
+    applyMode(MODE_ORDER[(i + 1) % MODE_ORDER.length]);
+  }
+
   function mountToggle() {
     if (!CONFIG.toggleButton || toggleEl || !document.body) return;
     const b = document.createElement('button');
     b.type = 'button';
-    b.textContent = enabled ? '🐟 阅读模式' : '🐟 已关闭';
-    // 样式全部走内联：注入的样式表被 disabled 时按钮不能变成裸文本
+    // 样式全部走内联：注入的样式表被切到 off 档时会整张清空，按钮不能变成裸文本
     Object.assign(b.style, {
       position: 'fixed', right: '14px', bottom: '14px', zIndex: '2147483647',
       padding: '4px 10px', fontSize: '12px', lineHeight: '1.4', borderRadius: '999px',
       border: '1px solid rgba(128,128,128,.45)', background: 'rgba(128,128,128,.12)',
-      color: 'rgba(128,128,128,.75)', cursor: 'pointer', opacity: '.4',
+      color: 'rgba(128,128,128,.75)', cursor: 'pointer',
       fontFamily: 'system-ui, sans-serif', boxShadow: 'none',
     });
-    b.title = `X 阅读模式 v${VERSION}｜${CONFIG.toggleHotkey || '无快捷键'} 切换`;
-    b.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); setEnabled(!enabled); });
+    b.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); cycleMode(); });
     document.body.appendChild(b);
     toggleEl = b;
+    syncToggle();
   }
 
   function matchHotkey(ev) {
@@ -397,7 +473,7 @@
   function scheduleScan(delay) {
     clearTimeout(scanTimer);
     scanTimer = setTimeout(() => {
-      if (!enabled) return;
+      if (!ACTIVE) return;
       scanCells(document);
       scanComposer();
       scanMedia();
@@ -416,7 +492,8 @@
       }
       if (headChanged) {
         ensureStyle();
-        if (styleEl && styleEl.disabled !== !enabled) styleEl.disabled = !enabled;
+        // X 不会动我们的样式表；这里只兜住「样式表被换掉后 off 档标记残留」这一种情况
+        if (styleEl) styleEl.disabled = !ACTIVE;
         enforceFavicon();
         enforceTitle();
       }
@@ -433,14 +510,10 @@
 
   // ---------- 入口 ----------
   function boot() {
-    log('v' + VERSION + ' 已启动');
-    ensureStyle();
-    if (document.body) {
-      mountToggle();
-      scheduleScan(0);
-    } else {
-      document.addEventListener('DOMContentLoaded', () => { mountToggle(); scheduleScan(0); }, { once: true });
-    }
+    log('v' + VERSION + ' 启动，档位 ' + mode);
+    applyMode(mode);
+    if (document.body) mountToggle();
+    else document.addEventListener('DOMContentLoaded', mountToggle, { once: true });
     startObserver();
     enforceFavicon();
     enforceTitle();
@@ -450,7 +523,7 @@
       if (isTypingTarget(ev.target)) return;
       if (!matchHotkey(ev)) return;
       ev.preventDefault();
-      setEnabled(!enabled);
+      cycleMode();
     }, true);
 
     // SPA 路由切换后时间线整片重建，重扫一次
