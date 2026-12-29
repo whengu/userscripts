@@ -7,10 +7,12 @@
 ## 安装
 
 1. 装好 Tampermonkey；Chrome / Edge 需要在扩展详情页打开「允许用户脚本」。
-2. 点开 [x-moyu.user.js](https://raw.githubusercontent.com/whengu/userscripts/main/x-moyu/x-moyu.user.js) 的 raw 链接，在篡改猴弹出的页面里点安装；或复制文件内容 → 篡改猴「添加新脚本」→ 粘贴 → `Ctrl+S`。
+2. 点开 [x-moyu.user.js](https://raw.githubusercontent.com/whengu/userscripts/main/x-moyu/x-moyu.user.js) 的 raw 链接，在篡改猴弹出的页面里点安装。
 3. 刷新已打开的 x.com 标签页。
 
-只想让它在主页信息流生效：把脚本头部的 `@match https://x.com/*` 改成 `@match https://x.com/home*`。
+**要自动更新就必须走链接安装**。脚本头的 `@updateURL` 指向本仓库 raw 地址，但篡改猴只在「通过链接安装」时把它登记成更新来源；把代码复制粘贴进去装的脚本没有来源记录，永远不会去检查更新。装好后把鼠标悬在右下角 `🐟` 按钮上，提示里的 `v版本号` 就是当前实际在跑的版本，可据此确认在线更新有没有落地。
+
+本地改动会被在线更新覆盖。想只让主页信息流生效，可以把脚本头的 `@match https://x.com/*` 改成 `@match https://x.com/home*`，但这处改动属于本地改，下次更新会被仓库版本盖回去——要长期保持就得在仓库里改。
 
 ## 配置
 

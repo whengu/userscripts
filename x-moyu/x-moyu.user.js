@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X.com 摸鱼阅读模式（去社交化）
 // @namespace    local.x-moyu
-// @version      1.1.0
+// @version      1.2.0
 // @description  把 x.com / twitter.com 压成纯内容阅读器：隐藏左右两栏与各种浮层、推广、升级引导、发帖框、认证徽章与关注按钮，信息流居中加宽、图片缩放，互动栏只留喜欢与书签；带一键还原开关。
 // @author       whengu
 // @homepageURL  https://github.com/whengu/userscripts/tree/main/x-moyu
@@ -73,6 +73,11 @@
   const STYLE_ID = 'x-moyu-style';
   const HIDDEN_CLS = 'x-moyu-hidden';
   const MEDIA_CLS = 'x-moyu-media';
+
+  // 在线更新靠 @version 比对，但装完之后没人看得见自己跑的是哪一版。
+  // @grant none 只关掉 GM_* 函数，GM_info 仍然可用（篡改猴官方文档），版本号从那里读，
+  // 避免在代码里再抄一份造成漂移；读不到时退回 dev，只影响提示文字。
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || 'dev';
 
   const SEL = {
     main: 'main[role="main"]',
@@ -363,7 +368,7 @@
       color: 'rgba(128,128,128,.75)', cursor: 'pointer', opacity: '.4',
       fontFamily: 'system-ui, sans-serif', boxShadow: 'none',
     });
-    b.title = `切换 X 阅读模式（${CONFIG.toggleHotkey || '无快捷键'}）`;
+    b.title = `X 阅读模式 v${VERSION}｜${CONFIG.toggleHotkey || '无快捷键'} 切换`;
     b.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); setEnabled(!enabled); });
     document.body.appendChild(b);
     toggleEl = b;
@@ -428,6 +433,7 @@
 
   // ---------- 入口 ----------
   function boot() {
+    log('v' + VERSION + ' 已启动');
     ensureStyle();
     if (document.body) {
       mountToggle();
