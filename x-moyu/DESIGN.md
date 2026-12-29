@@ -1,0 +1,108 @@
+# x-moyu — 设计与取证
+
+记录这个脚本为什么这么写、依赖站点的哪些结构、失效后怎么重新定位，以及验证到什么程度。改动脚本前先读这份。
+
+## 1. 需求与真实目标
+
+需求：浏览 x.com 时移除社交媒体元素，举例「左右两边的非信息流部分」，其余自行研究；后续追加：图片缩小、把喜欢和收藏放出来。
+
+真实目标：把 x.com 从「社交平台」压成「纯内容阅读器」——降低视觉上的社交属性（头像、互动数字、关注按钮、推广、升级引导），并让信息流占据可用宽度。
+
+明确不做：
+
+- 不做「老板键 / 伪装成工作页面」的整屏遮罩（另一套 UI，收益不明确）
+- 不改 X 的接口、不批量取数据、不搬运内容
+- 不点开「敏感内容」类闸门：原本计划的 `contentDisclosureButton` 自动点击，实测那个 testid 是**发帖框里的「内容披露」按钮**（发布侧工具），自动点它属于误伤，功能已删除
+- 推文详情、个人主页、搜索页不作为验收对象：需求只管主页信息流。脚本仍对整站生效，但不保证这些页面的观感
+
+## 2. 取证方式（可复现）
+
+不记录行号快照（重构即失效）。任何时候要重新确认结构，在 x.com 页面控制台执行下面三段：
+
+```js
+// 1) 三栏骨架 + 关键容器几何
+['header[role="banner"]', 'main[role="main"]',
+ '[data-testid="primaryColumn"]', '[data-testid="sidebarColumn"]']
+  .forEach(s => { const e = document.querySelector(s); const r = e?.getBoundingClientRect();
+    console.log(s, r && `${Math.round(r.x)} ${Math.round(r.width)} maxw=${getComputedStyle(e).maxWidth}`); });
+
+// 2) 当前页面全部 data-testid（选择器的唯一可靠来源）
+console.log([...new Set([...document.querySelectorAll('[data-testid]')]
+  .map(e => e.getAttribute('data-testid').replace(/-\d+$/, '-N')))].sort().join(' | '));
+
+// 3) 信息流每个卡片的身份（判断是不是广告 / 引导模块）
+document.querySelectorAll('[data-testid="primaryColumn"] [data-testid="cellInnerDiv"]')
+  .forEach((c,i) => console.log(i, [...new Set([...c.querySelectorAll('[data-testid]')]
+    .map(e => e.getAttribute('data-testid')))].join(','), '|', c.textContent.slice(0,50)));
+```
+
+取证覆盖的页面类型：主页时间线、推文详情、搜索、个人主页。
+
+## 3. 结构契约（实测依据 → 使用的选择器）
+
+| 目标 | 依据 | 选择器 |
+|---|---|---|
+| 左栏（导航 / 发帖 / 账号） | `header[role=banner]` 是 flex 行的第一列，占约 440px（内层 275） | `header[role="banner"]` |
+| 右栏（趋势、推荐关注、相关用户、顶部搜索框） | `div[data-testid="sidebarColumn"]`，在 `main` 内，宽约 350 | `[data-testid="sidebarColumn"]` |
+| 信息流列 | `div[data-testid="primaryColumn"]` 有 `max-width`，祖先还有若干层固定宽度 wrapper | 见脚本布局段 |
+| 窄屏底部导航 | `[data-testid="BottomBar"]`（桌面端高度为 0，但仍在 DOM） | 同名 testid |
+| Grok 抽屉 / 私信抽屉 | `#layers` 下的 `[data-testid="GrokDrawer"]`、`[data-testid="chat-drawer-root"]` | 同名 testid |
+| Premium 全屏遮罩 | `[data-testid="paywallScrim"]`，fixed 全屏，会拦截点击 | 同名 testid |
+| 互动区 | 每张 `article` 内 `role="group"`，是 `flex + space-between`；子节点 testid 为 `reply` / `retweet` / `like` / `bookmark`，浏览量是一个指向 `/analytics` 的链接，分享按钮只有本地化 `aria-label` | `article [role="group"]` |
+| Grok 悬浮按钮 | 无 testid；`aria-label` 含品牌名（品牌名各语言都出现，可当作例外） | `button[aria-label*="Grok"]` |
+| 头像 | `[data-testid="Tweet-User-Avatar"]`，其父元素是固定宽度的头像槽，只藏子元素会留下缩进 | `div:has(> [data-testid="Tweet-User-Avatar"])` |
+| 认证徽章 | `[data-testid="icon-verified"]` | 同名 testid |
+| 关注 / 私信按钮 | 卡片内 testid 形如 `<userId>-follow`；个人主页头部是 `userActions`、`sendDMFromProfile` | `[data-testid$="-follow"]` 等 |
+| 推广卡片 | 卡片内含 `[data-testid="placementTracking"]` 与四个 impression-pixel；另有叶子节点文本恰为「广告」（其他语言为 Promoted / 推广） | CSS `:has()` + JS 文本判定 |
+| 升级 / 推送引导卡片 | 卡片内含 `[data-testid="inlinePrompt"]` | `:has()` 规则 |
+| 发帖框 | 容器往上若干层全是无名 div；输入框 `tweetTextarea_*` 与发帖按钮 `tweetButtonInline` 有稳定 testid | 取二者最近公共祖先 |
+| 媒体块尺寸 | 媒体块高度由内联 `padding-bottom: X%` 这类**百分比撑比例**决定。对 `tweetPhoto` 或图片本身加 `zoom` / `max-width`，会「宽度缩了、高度不变」把图压扁；且 `zoom` 会被百分比解析抵消，实测等于没生效 | JS 给「只含媒体的最外层容器」打 class，CSS 只对它限宽 |
+
+两条影响全局的结论：
+
+- 布局是「flex 行 + `main` 内若干层固定宽度 wrapper」。隐藏左右两栏后**必须**同时放开这些 wrapper 的宽度，否则信息流仍被钉在原来的固定容器里偏左。更里面还有一层带 `max-width` 的时间线流，也要一起放开，不然列宽变了而推文没变。
+- `aria-label` 全部随界面语言变化，不能作为默认依据；只有 `data-testid` 和 `role` 稳定。
+
+## 4. 设计
+
+分层原则：**能用 CSS 声明式解决的绝不用 JS**。X 是虚拟列表，节点不断重建，JS 打补丁会漏。
+
+**样式层**：`document-start` 注入一个带 `id` 的 `<style>`，规则全部由配置生成。整体开关用 `HTMLStyleElement.disabled` 实现——JS 打的类名也依赖同一张样式表里的规则，所以一关就全部还原。推广与引导卡片用 `:has()` 表达。
+
+**JS 层**只做 CSS 表达不了的三件事：推广卡片的文本判定、发帖框与媒体块的定位、开关与隐身。
+
+- `MutationObserver` + 防抖，每轮**重新求值**，不给节点记永久账。React 会复用 `cellInnerDiv`，一旦按「这张卡上次判过」跳过，被复用成普通推文的节点会带着隐藏类永久消失——这是本脚本最容易出现的误杀，靠「重新求值 + 条件不再成立就撤销 class」避免。
+- 推广判定 = 卡片内有 `placementTracking`（CSS 承担），或存在文本恰为「广告 / 推广 / 促销 / Promoted / Ad / Advertisement」的**叶子节点**，且不在正文、用户名、链接、卡片内。用精确匹配而不是包含匹配，避免误伤正文里恰好提到「广告」的普通推文。
+- 发帖框 = 输入框与发帖按钮的最近公共祖先；媒体块 = 从 `tweetPhoto` 向上爬到「父容器里出现正文」为止。两者都带保险：容器里含正文或含卡片就放弃，宁可漏改不可误杀。
+- 开关：右下角浮动按钮 + 组合键（默认 `Alt+X`，X 自带快捷键是裸键，带修饰键不冲突），在输入框/富文本里不响应。
+- 隐身项（默认全关）：覆盖标签页标题、替换 favicon、整站灰度。favicon 替换要带「已经是我们的图标就不再动」的闸门，否则 `head` 变化的观察会由替换自身触发，变成无限循环。
+
+## 5. 风险
+
+- `data-testid` 是 X 的内部实现，随时可能改名 → 按「静默降级」设计：选择器失配只是某项不生效，不白屏；重取方法见 §2。
+- 隐藏右栏会带走顶部搜索框（实测它挂在 `sidebarColumn` 里）。缓解：`Alt+X` 临时还原。
+- 媒体缩放依赖「内联 `padding-bottom` 撑比例」这个结构。X 若改用 `aspect-ratio`，同为宽度驱动，仍然成立；若改成 JS 量尺寸写死像素，则需要回来改这里。
+- 未验证：窄屏移动布局；GIF/视频推文的具体缩放效果（种子选择器已覆盖 `video`，但验证时视口内没有视频推文）。
+
+## 6. 验证方法
+
+篡改猴不便于自动化，因此按「同一段代码、同一条执行路径」验证：把脚本文件原样注入真实页面（等同 `@grant none` 的注入路径），逐项看几何与可见性。这个注入时机比篡改猴更苛刻（页面已渲染完才注入），能过就代表不依赖挂载时序。
+
+断言以几何与可见性为准，不靠「看起来对」：两栏不可见；`primaryColumn` 宽度等于配置值且水平居中；互动栏只剩配置的动作；推广卡片不可见而普通推文卡片数量不减少（防误杀）；媒体块宽高比不变。再补交互回归：滚动到底继续加载、`Alt+X` 能整体还原再恢复。
+
+## 7. 验证结果（2026-12-02，真实页面）
+
+| 断言 | 结果 |
+|---|---|
+| 左栏 / 右栏不可见 | 通过（左栏、右栏、搜索框、Premium 遮罩、Grok 抽屉全部隐藏） |
+| 信息流宽度与居中 | 通过（按配置 760px，左右留白基本相等，按布局视口精确居中） |
+| 卡片未被误杀 | 通过（隐藏的只有带 `placementTracking` 的推广卡片，普通推文一张不少） |
+| 互动栏只留喜欢 + 书签 | 通过（回复 / 转帖 / 浏览量 / 分享隐藏；喜欢保留计数且可点击，书签可用） |
+| 发帖框 | 通过（只拆零件会留一条空带，找公共祖先整块塌陷后归零） |
+| 媒体缩放 0.6 | 通过（单图与多图条宽高比不变、不留空白，推文整体变矮） |
+| `Alt+X` 双向开关 | 通过（关闭后两栏与图片原样回来，再按全部还原；发帖框标记会重打，说明记账清理正确） |
+| 无限滚动 | 通过（滚到底继续追加卡片） |
+
+顺带确认（非验收对象）：推文详情页与个人主页同样生效，头部、简介、时间线都在。
+
+一处与脚本无关的现象：链接预览卡片的配图显示为占位灰块，控制台是 `ERR_BLOCKED_BY_CLIENT`，来自本机广告拦截。

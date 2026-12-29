@@ -1,0 +1,14 @@
+# 验证截图与过程材料：含真实账号信息，一律不入库
+tmp/
+
+# 编辑器与系统垃圾
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+.idea/
+.vscode/
+
+# 依赖与日志
+node_modules/
+*.log
